@@ -100,6 +100,7 @@ internal sealed class MainForm : Form
     private readonly ListBox portQueue = new();
     private readonly CheckedListBox availableMaps = new();
     private readonly ListBox mapQueue = new();
+    private readonly Button stageMapButton = new();
     private readonly CheckBox adjustMapLighting = new();
     private readonly CheckBox darkModeToggle = new();
     private readonly NumericUpDown sunIntensity = new();
@@ -736,7 +737,7 @@ internal sealed class MainForm : Form
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
-            Padding = new Padding(4, 20, 4, 0),
+            Padding = new Padding(4, 0, 4, 0),
             Tag = ThemeRole.Surface
         };
         var add = new Button { Text = "Add checked  →", AutoSize = true, Width = 112 };
@@ -745,12 +746,14 @@ internal sealed class MainForm : Form
         var remove = new Button { Text = "←  Remove", AutoSize = true, Width = 112 };
         StyleButton(remove);
         remove.Click += (_, _) => RemoveSelectedMaps();
-        var clear = new Button { Text = "Clear queue", AutoSize = true, Width = 112 };
-        StyleButton(clear);
-        clear.Click += (_, _) => mapQueue.Items.Clear();
+        stageMapButton.Text = "Stage for editing";
+        stageMapButton.AutoSize = true;
+        stageMapButton.Width = 112;
+        StyleButton(stageMapButton);
+        stageMapButton.Click += async (_, _) => await StageSelectedMapAsync();
         panel.Controls.Add(add);
         panel.Controls.Add(remove);
-        panel.Controls.Add(clear);
+        panel.Controls.Add(stageMapButton);
         return panel;
     }
 
@@ -1224,6 +1227,188 @@ internal sealed class MainForm : Form
         }
     }
 
+    private async Task StageSelectedMapAsync()
+    {
+        if (building)
+        {
+            return;
+        }
+
+        string[] selectedMaps = mapQueue.SelectedItems.Cast<string>().ToArray();
+        if (selectedMaps.Length == 0 && mapQueue.Items.Count == 1 && mapQueue.Items[0] is string onlyMap)
+        {
+            selectedMaps = [onlyMap];
+        }
+        if (selectedMaps.Length != 1 ||
+            !MapCatalog.Contains(selectedMaps[0], StringComparer.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(this, "Select exactly one map in the queue to stage.",
+                "Select one map", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        string mapName = selectedMaps[0];
+        string? validationError = ValidateInputs(
+            out _,
+            out int minimumRamGb,
+            out int threadCount,
+            requireZoneName: false);
+        if (validationError is not null)
+        {
+            MessageBox.Show(this, validationError, "Cannot stage map", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        string sharedWorkspaceRoot = Path.GetFullPath(workPath.Text.Trim());
+        string stagedMapsRoot = Path.Combine(sharedWorkspaceRoot, "StagedMaps");
+        string stagedWorkspace = Path.Combine(stagedMapsRoot, mapName);
+        if (Directory.Exists(stagedWorkspace) || File.Exists(stagedWorkspace))
+        {
+            if (MapPackBuild.IsCompletedStage(stagedWorkspace))
+            {
+                log.Clear();
+                OpenStagedMapWorkspace(mapName, stagedWorkspace);
+                return;
+            }
+
+            MessageBox.Show(this,
+                "An incomplete staged workspace already exists. Move or remove it manually before staging this map again:\r\n" + stagedWorkspace,
+                "Incomplete staged map", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        double? targetSunIntensity = adjustMapLighting.Checked ? (double)sunIntensity.Value : null;
+        double? bakedScale = adjustMapLighting.Checked ? (double)bakedLightmapScale.Value : null;
+        string h1InstallRoot = Path.GetFullPath(h1Path.Text.Trim());
+        string s2InstallRoot = Path.GetFullPath(s2Path.Text.Trim());
+        ulong freeMemoryGb = SystemMemory.GetAvailableBytes() / 1024 / 1024 / 1024;
+        if (freeMemoryGb < (ulong)minimumRamGb)
+        {
+            MessageBox.Show(this,
+                string.Format(CultureInfo.CurrentCulture, "Only {0} GB of RAM is currently available. Free at least {1} GB and retry.", freeMemoryGb, minimumRamGb),
+                "Not enough available RAM", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        log.Clear();
+        try
+        {
+            PrepareGameZoneJunctions(h1InstallRoot, s2InstallRoot);
+        }
+        catch (Exception ex)
+        {
+            AppendLog(string.Format(CultureInfo.CurrentCulture, "ERROR: {0}", ex.Message));
+            MessageBox.Show(this, ex.Message, "Could not create game zone pointers",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        SaveSettings();
+        building = true;
+        buildButton.Enabled = false;
+        cancelButton.Enabled = true;
+        stageMapButton.Enabled = false;
+        buildCancellation = new CancellationTokenSource();
+
+        string temporaryWorkspace = Path.Combine(
+            stagedMapsRoot,
+            ".staging_" + mapName + "_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            AppendLog(string.Format(CultureInfo.CurrentCulture, "Staging {0} for editing...", mapName));
+            var builder = CreateMapPackBuild(
+                temporaryWorkspace,
+                sharedWorkspaceRoot,
+                threadCount,
+                targetSunIntensity,
+                bakedScale);
+            string stagedPath = await builder.StageAsync(
+                mapName,
+                temporaryWorkspace,
+                buildCancellation.Token);
+            Directory.Move(stagedPath, stagedWorkspace);
+            OpenStagedMapWorkspace(mapName, stagedWorkspace);
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("Map staging cancelled. Partial files, if any, were kept at: " + temporaryWorkspace);
+            MessageBox.Show(this,
+                "Map staging was cancelled. Partial files, if any, were kept at:\r\n" + temporaryWorkspace,
+                "Map staging cancelled", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            AppendLog(string.Format(CultureInfo.CurrentCulture, "ERROR: Could not stage {0}: {1}", mapName, ex.Message));
+            AppendLog("Partial files, if any, were kept at: " + temporaryWorkspace);
+            MessageBox.Show(this,
+                string.Format(CultureInfo.CurrentCulture,
+                    "Could not stage {0}:\r\n{1}\r\n\r\nPartial files, if any, were kept at:\r\n{2}",
+                    mapName,
+                    ex.Message,
+                    temporaryWorkspace),
+                "Map staging failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            buildCancellation?.Dispose();
+            buildCancellation = null;
+            building = false;
+            buildButton.Enabled = true;
+            buildButton.Text = activeTabIndex == 0 ? "Build weapon pack" : "Build map batch";
+            cancelButton.Enabled = false;
+            stageMapButton.Enabled = true;
+        }
+    }
+
+    private void OpenStagedMapWorkspace(string mapName, string workspace)
+    {
+        AppendLog(string.Format(CultureInfo.CurrentCulture, "Staged workspace for {0}: {1}", mapName, workspace));
+        AppendLog(string.Format(CultureInfo.CurrentCulture,
+            "Edit zone_source\\{0}.csv and files under zonetool\\{0}; Build Map Batch will use these staged files.",
+            mapName));
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = "\"" + workspace + "\"",
+                UseShellExecute = true
+            };
+            if (Process.Start(startInfo) is null)
+            {
+                throw new InvalidOperationException("Could not start File Explorer.");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog(string.Format(CultureInfo.CurrentCulture, "Could not open File Explorer: {0}", ex.Message));
+            MessageBox.Show(this,
+                string.Format(CultureInfo.CurrentCulture,
+                    "Map {0} is staged at:\r\n{1}\r\n\r\nFile Explorer could not be opened:\r\n{2}",
+                    mapName,
+                    workspace,
+                    ex.Message),
+                "Could not open staged map", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private MapPackBuild CreateMapPackBuild(
+        string workspaceRoot,
+        string sharedWorkspaceRoot,
+        int threadCount,
+        double? targetSunIntensity,
+        double? bakedScale) =>
+        new(
+            toolPath.Text.Trim(),
+            Path.Combine(AppContext.BaseDirectory, "mwr"),
+            Path.Combine(AppContext.BaseDirectory, "wwii"),
+            workspaceRoot,
+            sharedWorkspaceRoot,
+            threadCount,
+            targetSunIntensity,
+            bakedScale,
+            AppendLog);
+
     private async Task BuildMapsAsync()
     {
         if (building)
@@ -1261,6 +1446,7 @@ internal sealed class MainForm : Form
         double? bakedScale = adjustMapLighting.Checked ? (double)bakedLightmapScale.Value : null;
         string h1InstallRoot = Path.GetFullPath(h1Path.Text.Trim());
         string s2InstallRoot = Path.GetFullPath(s2Path.Text.Trim());
+        string sharedWorkspaceRoot = Path.GetFullPath(workPath.Text.Trim());
         ulong freeMemoryGb = SystemMemory.GetAvailableBytes() / 1024 / 1024 / 1024;
         if (freeMemoryGb < (ulong)minimumRamGb)
         {
@@ -1287,13 +1473,14 @@ internal sealed class MainForm : Form
         building = true;
         buildButton.Enabled = false;
         cancelButton.Enabled = true;
+        stageMapButton.Enabled = false;
         buildCancellation = new CancellationTokenSource();
 
         var successfulMaps = new List<(string Map, string Output)>();
         var failedMaps = new List<(string Map, string Reason)>();
         var cancelledMaps = new List<string>();
         string runRoot = Path.Combine(
-            workPath.Text.Trim(),
+            sharedWorkspaceRoot,
             $"Maps_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}");
 
         try
@@ -1307,16 +1494,12 @@ internal sealed class MainForm : Form
                     targetSunIntensity.Value.ToString("0.###", CultureInfo.InvariantCulture),
                     bakedScale!.Value.ToString("0.##", CultureInfo.InvariantCulture))
                 : "Lighting adjustment disabled; map lighting values will be left unchanged.");
-            var builder = new MapPackBuild(
-                toolPath.Text.Trim(),
-                Path.Combine(AppContext.BaseDirectory, "mwr"),
-                Path.Combine(AppContext.BaseDirectory, "wwii"),
+            var builder = CreateMapPackBuild(
                 runRoot,
-                Path.GetFullPath(workPath.Text.Trim()),
+                sharedWorkspaceRoot,
                 threadCount,
                 targetSunIntensity,
-                bakedScale,
-                AppendLog);
+                bakedScale);
 
             for (int i = 0; i < selectedMaps.Length; i++)
             {
@@ -1363,6 +1546,7 @@ internal sealed class MainForm : Form
             buildButton.Enabled = true;
             buildButton.Text = activeTabIndex == 0 ? "Build weapon pack" : "Build map batch";
             cancelButton.Enabled = false;
+            stageMapButton.Enabled = true;
         }
     }
 
@@ -1772,6 +1956,8 @@ internal sealed class MapPackBuild(
     double? bakedLightmapScale,
     Action<string> log)
 {
+    private const string StageMarkerFileName = ".map-stage-complete";
+
     private static readonly Regex RatScriptReferencePattern = new(
         @"^[^\r\n]*maps[\\/]+mp[\\/]+_rats(?:\.gsc)?\b[^\r\n]*(?:\r?\n|$)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
@@ -1782,13 +1968,13 @@ internal sealed class MapPackBuild(
         @"(?m)^[ \t]*(?<prefix>""(?:sunlighthdr|sunlight)""[ \t]*""[ \t]*)(?<value>[^""\r\n]+)(?<suffix>""[ \t]*\r?)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    public static bool IsCompletedStage(string workspacePath) =>
+        Directory.Exists(workspacePath) &&
+        File.Exists(Path.Combine(workspacePath, StageMarkerFileName));
+
     public async Task<string> RunAsync(string mapName, CancellationToken cancellationToken)
     {
-        if (!Regex.IsMatch(mapName, "^mp_[A-Za-z0-9_]+$"))
-        {
-            throw new ArgumentException(string.Format(CultureInfo.CurrentCulture, "Invalid multiplayer map name: {0}", mapName), nameof(mapName));
-        }
-
+        ValidateMapName(mapName);
         cancellationToken.ThrowIfCancellationRequested();
         string output = Path.Combine(s2Path, "zone", mapName + ".ff");
         if (File.Exists(output) || Directory.Exists(output))
@@ -1797,7 +1983,65 @@ internal sealed class MapPackBuild(
                 string.Format(CultureInfo.CurrentCulture, "Refusing to overwrite an existing S2 zone. Move or back up this file, then retry:\r\n{0}", output));
         }
 
-        string mapWorkspace = Path.Combine(workspaceRoot, mapName);
+        string stagedWorkspace = Path.Combine(sharedWorkspaceRoot, "StagedMaps", mapName);
+        if (File.Exists(stagedWorkspace))
+        {
+            throw new IOException(string.Format(CultureInfo.CurrentCulture,
+                "A file exists where the staged map workspace should be: {0}", stagedWorkspace));
+        }
+
+        string mapWorkspace;
+        if (Directory.Exists(stagedWorkspace))
+        {
+            if (!IsCompletedStage(stagedWorkspace))
+            {
+                throw new InvalidDataException(string.Format(CultureInfo.CurrentCulture,
+                    "The staged map workspace is incomplete and was not used: {0}", stagedWorkspace));
+            }
+
+            mapWorkspace = stagedWorkspace;
+            log(string.Format(CultureInfo.CurrentCulture, "Using staged map workspace: {0}", mapWorkspace));
+        }
+        else
+        {
+            mapWorkspace = Path.Combine(workspaceRoot, mapName);
+            await StageAsync(mapName, mapWorkspace, cancellationToken);
+        }
+
+        log(string.Format(CultureInfo.CurrentCulture, "Building S2 zone {0}...", mapName));
+        await ZoneToolProcess.RunAsync(
+            toolPath,
+            mapWorkspace,
+            log,
+            cancellationToken,
+            "-game", "s2", "-path", s2Path,
+            "buildzone", mapName);
+
+        log(string.Format(CultureInfo.CurrentCulture, "Verifying S2 zone {0}...", mapName));
+        await ZoneToolProcess.RunAsync(
+            toolPath,
+            mapWorkspace,
+            log,
+            cancellationToken,
+            "-game", "s2", "-path", s2Path,
+            "verifyzone", mapName);
+        EnsureExists(output, string.Format(CultureInfo.CurrentCulture, "ZoneTool reported success but the expected fastfile was not created: {0}", output));
+        return output;
+    }
+
+    public async Task<string> StageAsync(
+        string mapName,
+        string mapWorkspace,
+        CancellationToken cancellationToken)
+    {
+        ValidateMapName(mapName);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Directory.Exists(mapWorkspace) || File.Exists(mapWorkspace))
+        {
+            throw new IOException(string.Format(CultureInfo.CurrentCulture,
+                "Refusing to overwrite an existing map staging workspace: {0}", mapWorkspace));
+        }
+
         string dumpDirectory = Path.Combine(mapWorkspace, "dump", mapName);
         string modDirectory = Path.Combine(mapWorkspace, "zonetool", mapName);
         string sourceDirectory = Path.Combine(mapWorkspace, "zone_source");
@@ -1860,25 +2104,17 @@ internal sealed class MapPackBuild(
         CorrectGeneratedMapCsv(mapName, sourceCsv, Path.Combine(dumpDirectory, mapName + ".csv"), modDirectory, log);
         AddSharedAssetsSearchPath(sourceCsv, Path.Combine(sharedWorkspaceRoot, "zonetool_paths"), log);
 
-        log(string.Format(CultureInfo.CurrentCulture, "Building S2 zone {0}...", mapName));
-        await ZoneToolProcess.RunAsync(
-            toolPath,
-            mapWorkspace,
-            log,
-            cancellationToken,
-            "-game", "s2", "-path", s2Path,
-            "buildzone", mapName);
+        File.WriteAllText(Path.Combine(mapWorkspace, StageMarkerFileName), mapName, new UTF8Encoding(false));
+        log(string.Format(CultureInfo.CurrentCulture, "Map staging complete: {0}", mapWorkspace));
+        return mapWorkspace;
+    }
 
-        log(string.Format(CultureInfo.CurrentCulture, "Verifying S2 zone {0}...", mapName));
-        await ZoneToolProcess.RunAsync(
-            toolPath,
-            mapWorkspace,
-            log,
-            cancellationToken,
-            "-game", "s2", "-path", s2Path,
-            "verifyzone", mapName);
-        EnsureExists(output, string.Format(CultureInfo.CurrentCulture, "ZoneTool reported success but the expected fastfile was not created: {0}", output));
-        return output;
+    private static void ValidateMapName(string mapName)
+    {
+        if (!Regex.IsMatch(mapName, "^mp_[A-Za-z0-9_]+$"))
+        {
+            throw new ArgumentException(string.Format(CultureInfo.CurrentCulture, "Invalid multiplayer map name: {0}", mapName), nameof(mapName));
+        }
     }
 
     private static int CopyMapAssets(string source, string destination)
